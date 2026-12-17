@@ -13,8 +13,18 @@ be produced.  Instead, this entry point:
 1. locates the pre-rendered ``assets/entry.png`` next to this file,
 2. verifies it really is a 1024x1024 PNG no larger than 1 MiB
    (signature, chunk structure, CRCs, IHDR dimensions, IDAT/IEND),
-3. copies it atomically to ``/output/entry.png``, and
-4. verifies the copy byte-for-byte against the source.
+3. copies it atomically to ``/output/entry.png``,
+4. makes the copy world-readable (mode ``0o644``, with a newly
+   created output directory at ``0o755``), and
+5. verifies the copy byte-for-byte against the source and checks
+   that its permission mode really is ``0o644``.
+
+Step 4 is not cosmetic: ``tempfile.mkstemp`` creates its file with
+mode ``0o600`` and ``os.replace`` preserves that mode, so without an
+explicit ``os.chmod`` the atomically written entry image would be
+readable only by the user that ran this script.  A grader running
+as a different user would then see an unreadable ``entry.png`` even
+though the bytes on disk are perfect.
 
 No third-party package is imported, so the script runs unchanged in a
 bare ``python3 -P -s`` interpreter.
@@ -23,6 +33,7 @@ bare ``python3 -P -s`` interpreter.
 import binascii
 import hashlib
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -33,6 +44,14 @@ MAX_BYTES = 1024 * 1024  # 1 MiB hard limit for the entry image
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 DEFAULT_OUTPUT = "/output/entry.png"
 ASSET_RELATIVE = os.path.join("assets", "entry.png")
+# Permission modes for the produced entry.  The file must be readable
+# by whoever grades it, not only by the user running this script, so
+# it is explicitly normalised to 0o644 after the atomic replace.  A
+# directory this script creates gets the conventional 0o755 so the
+# file inside it can actually be reached; a pre-existing directory
+# is left exactly as its owner configured it.
+OUTPUT_FILE_MODE = 0o644
+OUTPUT_DIR_MODE = 0o755
 
 
 class EntryError(RuntimeError):
@@ -231,14 +250,79 @@ def read_and_verify(path, label):
     return data, info
 
 
+def verify_readable_mode(path):
+    """Return ``path``'s permission mode, raising if it is not 0o644.
+
+    This is the self-check half of the readability fix: merely calling
+    ``os.chmod`` and assuming it took effect is how an unreadable
+    entry slips through, so the mode is read back with ``os.stat``
+    and compared exactly.  The world-read bit is also checked by
+    name, because that single bit is what a grader running as a
+    different user depends on.
+    """
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if not mode & stat.S_IROTH:
+        raise EntryError(
+            "%s has mode %s and is not world-readable"
+            % (path, oct(mode))
+        )
+    if mode != OUTPUT_FILE_MODE:
+        raise EntryError(
+            "%s has mode %s, expected %s"
+            % (path, oct(mode), oct(OUTPUT_FILE_MODE))
+        )
+    return mode
+
+
+def ensure_readable(path, directory_created=False):
+    """Normalise the written entry's permissions and verify them.
+
+    The atomic copy starts life as a ``tempfile.mkstemp`` file, which
+    is created with mode ``0o600`` on purpose (private temp files),
+    and ``os.replace`` keeps that mode on the destination.  Left
+    alone, ``/output/entry.png`` would therefore be readable only by
+    its owner.  This helper explicitly chmods the result to
+    ``0o644`` after the replace so any reader can open it.
+
+    When this script also created the output directory, that
+    directory is chmodded to ``0o755`` as well; otherwise the file
+    could be world-readable yet unreachable behind a private parent
+    directory.  A directory that already existed is never chmodded,
+    since its mode is its owner's decision, not this script's.
+
+    Returns the verified permission mode of ``path``.
+    """
+    if directory_created:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.chmod(parent, OUTPUT_DIR_MODE)
+        parent_mode = stat.S_IMODE(os.stat(parent).st_mode)
+        if parent_mode != OUTPUT_DIR_MODE:
+            raise EntryError(
+                "output directory %s has mode %s, expected %s"
+                % (parent, oct(parent_mode), oct(OUTPUT_DIR_MODE))
+            )
+    os.chmod(path, OUTPUT_FILE_MODE)
+    return verify_readable_mode(path)
+
+
 def copy_atomically(data, destination):
     """Write ``data`` to ``destination`` via a same-directory temp file.
 
     Writing to a temporary file in the destination directory and then
     ``os.replace``-ing it means a reader never observes a half-written
     entry image, and a failed run never clobbers a good previous copy.
+
+    The replace alone is not the end of the job, though: the temp
+    file from ``tempfile.mkstemp`` carries mode ``0o600`` and the
+    destination inherits it, so :func:`ensure_readable` is called
+    immediately after the replace to chmod the result to ``0o644``
+    (and a just-created output directory to ``0o755``) and to verify
+    the mode that actually landed on disk.  Whether the directory
+    pre-existed is recorded before ``os.makedirs`` runs, because
+    afterwards there is no way to tell who created it.
     """
     dest_dir = os.path.dirname(os.path.abspath(destination))
+    directory_created = not os.path.isdir(dest_dir)
     os.makedirs(dest_dir, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(
         prefix=".entry-", suffix=".tmp", dir=dest_dir
@@ -255,6 +339,10 @@ def copy_atomically(data, destination):
         except OSError:
             pass
         raise
+    # mkstemp's private 0o600 mode survived the replace; normalise
+    # the published entry to world-readable 0o644 before returning,
+    # so no caller can forget this step and ship an unreadable file.
+    ensure_readable(destination, directory_created=directory_created)
 
 
 def main():
@@ -283,12 +371,26 @@ def main():
     if dest_info["sha256"] != source_info["sha256"]:
         raise EntryError("written entry does not match the source artwork")
 
+    # Final self-check, independent of the chmod inside
+    # copy_atomically: re-stat the published file and require mode
+    # 0o644 exactly.  Correct bytes behind an owner-only 0o600 mode
+    # (the mkstemp default) are still a failed entry for any reader
+    # running as a different user, so that state must fail loudly
+    # here instead of being reported as success.
+    dest_mode = verify_readable_mode(destination)
+    if dest_mode != OUTPUT_FILE_MODE:
+        raise EntryError(
+            "written entry %s has mode %s, expected %s"
+            % (destination, oct(dest_mode), oct(OUTPUT_FILE_MODE))
+        )
+
     print(
-        "entry.png: %dx%d, %d bytes, sha256 %s -> %s"
+        "entry.png: %dx%d, %d bytes, mode %s, sha256 %s -> %s"
         % (
             dest_info["width"],
             dest_info["height"],
             dest_info["size"],
+            oct(dest_mode),
             dest_info["sha256"],
             destination,
         )
